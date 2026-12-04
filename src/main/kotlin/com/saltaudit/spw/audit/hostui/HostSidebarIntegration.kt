@@ -104,6 +104,11 @@ class HostSidebarIntegration(
     @Volatile
     private var replayingNavigation: Boolean = false
 
+    @Volatile
+    private var invokingOwnSidebarRow: Boolean = false
+
+    private val loggedHighlightSuppress = AtomicBoolean(false)
+
     fun updateSidebarConfig(enabled: Boolean, label: String) {
         runOnEdt {
             sidebarEnabledState.value = enabled
@@ -270,7 +275,7 @@ class HostSidebarIntegration(
                                 }
                             }
                             val iconTint = remember(style, isSelected) {
-                                bridge.sidebarIconColor(style, active = isSelected)
+                                resolveOwnIconColor(bridge, style, active = isSelected)
                             }
                             val modifier = Modifier
                                 .semantics {
@@ -283,68 +288,74 @@ class HostSidebarIntegration(
                                     AuditSidebarIcon(color = iconTint)
                                 }
                             }
-                            invokeSidebarRowDirect(
+                            invokeOwnSidebarRow(
                                 bridge = bridge,
                                 label = label,
                                 isSelected = isSelected,
-                                arg2 = null,
-                                arg3 = false,
-                                arg4 = modifier,
-                                arg5 = null,
-                                arg6 = null,
+                                modifier = modifier,
                                 icon = icon,
-                                composer = currentComposer,
-                                defaultMask = 108
+                                composer = currentComposer
                             )
                         }
                     }
                 }
             )
 
-            // 1b. Suppress host sidebar active highlight while SaltAudit is open using a Compose hook
-            // (SPW 1.20.0+ enforces replaceComposable instead of hookMethod on @Composable targets).
-            // Scoped strictly to SPW's own sidebar class and isolated so it can never block main hooks.
+            // 1b. Suppress host sidebar highlight (gray background pill & left blue indicator bar)
+            // while SaltAudit is active.
+            // Note: SPW 1.20.0's R8-optimized WorkshopMethodAdvice returns the JVM zero value when
+            // MethodHookParam.setResult(...) skips the original method:
+            //   - backgroundColor(Boolean, Boolean): Long -> 0L == Compose Color.Transparent (hides gray pill)
+            //   - showIndicator(): Boolean               -> false (hides blue indicator bar)
+            // We intentionally do NOT skip TextStyle (would return null -> NPE) or contentColor (0L -> invisible text).
             runCatching {
-                val controlTarget = bridge.targets.sidebar.control
-                installed += registrar.replaceComposable(
-                    className = controlTarget.className,
-                    methodName = controlTarget.name,
-                    inClass = entrySite.target.className,
-                    parameterTypes = controlTarget.beforeComposerParameters,
-                    priority = 60,
-                    content = object : ComposableHook() {
-                        @Composable
-                        override fun Content(call: UiHookCall) {
-                            val args = call.arguments
-                            val label = args.getOrNull(0) as? String ?: ""
-                            val origSelected = args.getOrNull(1) as? Boolean ?: false
-                            val effectiveSelected = if (embeddedActive.value) false else origSelected
-                            val arg2 = args.getOrNull(2)
-                            val arg3 = args.getOrNull(3) as? Boolean ?: false
-                            val arg4 = args.getOrNull(4)
-                            val arg5 = args.getOrNull(5)
-                            val arg6 = args.getOrNull(6)
-                            val icon = args.getOrNull(7)
-                            var defaultMask = 0
-                            if (arg2 == null) defaultMask = defaultMask or 4
-                            if (arg4 == null) defaultMask = defaultMask or 16
-                            if (arg5 == null) defaultMask = defaultMask or 32
-                            if (arg6 == null) defaultMask = defaultMask or 64
-                            invokeSidebarRowDirect(
-                                bridge = bridge,
-                                label = label,
-                                isSelected = effectiveSelected,
-                                arg2 = arg2,
-                                arg3 = arg3,
-                                arg4 = arg4,
-                                arg5 = arg5,
-                                arg6 = arg6,
-                                icon = icon,
-                                composer = currentComposer,
-                                defaultMask = defaultMask
-                            )
+                var hookedCount = 0
+                val bgMethod = bridge.styleBackgroundMethod
+                if (bgMethod != null) {
+                    installed += registrar.hookMethod(
+                        className = bgMethod.declaringClass.name,
+                        methodName = bgMethod.name,
+                        parameterTypes = bgMethod.parameterTypes.map { it.name },
+                        callback = object : MethodHook(60) {
+                            override fun before(call: MethodHookParam) {
+                                if (invokingOwnSidebarRow) return
+                                // Always read embeddedActive.value inside sidebarRowMethod so every host
+                                // sidebar row's Compose recompose scope subscribes to enter/exit transitions.
+                                val active = embeddedActive.value
+                                if (!active) return
+                                val args = call.args
+                                if (args.isNotEmpty() && args[0] == true) {
+                                    call.setResult(0L)
+                                    if (loggedHighlightSuppress.compareAndSet(false, true)) {
+                                        PluginLog.info("Host sidebar active highlight suppressed cleanly")
+                                    }
+                                }
+                            }
                         }
-                    }
+                    )
+                    hookedCount++
+                }
+
+                val indicatorMethod = bridge.styleIndicatorMethod
+                if (indicatorMethod != null) {
+                    installed += registrar.hookMethod(
+                        className = indicatorMethod.declaringClass.name,
+                        methodName = indicatorMethod.name,
+                        parameterTypes = emptyList(),
+                        callback = object : MethodHook(60) {
+                            override fun before(call: MethodHookParam) {
+                                if (invokingOwnSidebarRow) return
+                                val active = embeddedActive.value
+                                if (active) {
+                                    call.setResult(false)
+                                }
+                            }
+                        }
+                    )
+                    hookedCount++
+                }
+                PluginLog.info(
+                    "Sidebar single-selection highlight hook active (bgHook=${bgMethod != null}, indicatorHook=${indicatorMethod != null}, total=$hookedCount)"
                 )
             }.onFailure { err ->
                 PluginLog.warn("Optional host sidebar highlight suppression hook skipped", err)
@@ -417,33 +428,42 @@ class HostSidebarIntegration(
         }
     }
 
-    private fun invokeSidebarRowDirect(
+    private fun resolveOwnIconColor(bridge: PreparedBridge, style: Any?, active: Boolean): Color {
+        invokingOwnSidebarRow = true
+        return try {
+            bridge.sidebarIconColor(style, active = active)
+        } finally {
+            invokingOwnSidebarRow = false
+        }
+    }
+
+    private fun invokeOwnSidebarRow(
         bridge: PreparedBridge,
         label: String,
         isSelected: Boolean,
-        arg2: Any?,
-        arg3: Boolean,
-        arg4: Any?,
-        arg5: Any?,
-        arg6: Any?,
-        icon: Any?,
-        composer: androidx.compose.runtime.Composer,
-        defaultMask: Int
+        modifier: Modifier,
+        icon: @Composable BoxScope.() -> Unit,
+        composer: androidx.compose.runtime.Composer
     ) {
-        bridge.sidebarRowMethod.invoke(
-            null,
-            label,
-            isSelected,
-            arg2,
-            arg3,
-            arg4,
-            arg5,
-            arg6,
-            icon,
-            composer,
-            0,
-            defaultMask
-        )
+        invokingOwnSidebarRow = true
+        try {
+            bridge.sidebarRowMethod.invoke(
+                null,
+                label,
+                isSelected,
+                null,
+                false,
+                modifier,
+                null,
+                null,
+                icon,
+                composer,
+                0,
+                108
+            )
+        } finally {
+            invokingOwnSidebarRow = false
+        }
     }
 
     private fun runOnEdt(block: () -> Unit) {
@@ -514,6 +534,24 @@ class HostSidebarIntegration(
             it.parameterTypes.toList() == listOf(Boolean::class.javaPrimitiveType) &&
                 it.returnType == Long::class.javaPrimitiveType
         }
+
+        // Unique (Boolean, Boolean) -> Long method on styleType returning the item background Color.
+        val styleBackgroundMethod: Method? = styleType.declaredMethods.firstOrNull { m ->
+            !JavaModifier.isStatic(m.modifiers) &&
+                !m.isSynthetic &&
+                !m.isBridge &&
+                m.parameterTypes.toList() == listOf(Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType) &&
+                m.returnType == Long::class.javaPrimitiveType
+        }?.also { it.trySetAccessible() }
+
+        // Unique () -> Boolean method on styleType controlling the left blue selection indicator bar.
+        val styleIndicatorMethod: Method? = styleType.declaredMethods.firstOrNull { m ->
+            !JavaModifier.isStatic(m.modifiers) &&
+                !m.isSynthetic &&
+                !m.isBridge &&
+                m.parameterCount == 0 &&
+                m.returnType == Boolean::class.javaPrimitiveType
+        }?.also { it.trySetAccessible() }
 
         val navigation: PreparedNavigation? = targets.navigation?.let { nav ->
             runCatching {
