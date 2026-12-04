@@ -44,6 +44,27 @@ object HostPlaylistBridge {
         val description: String
     )
 
+    data class ListenPlayCounts(
+        val byTrackId: Map<String, Int>,
+        val byAudioHash: Map<String, Int>
+    ) {
+        fun resolve(trackId: String, audioHash: String, legacyPlayCount: Int = 0): Int {
+            val byId = if (trackId.isNotBlank()) byTrackId[trackId] ?: 0 else 0
+            val byHash = if (audioHash.isNotBlank()) byAudioHash[audioHash] ?: 0 else 0
+            return maxOf(byId, byHash, legacyPlayCount)
+        }
+
+        val isEmpty: Boolean
+            get() = byTrackId.isEmpty() && byAudioHash.isEmpty()
+
+        companion object {
+            val EMPTY = ListenPlayCounts(emptyMap(), emptyMap())
+        }
+    }
+
+    private const val LISTEN_COUNTS_SQL =
+        "SELECT trackId, audioHash, COUNT(*) FROM Listen GROUP BY trackId, audioHash"
+
     private const val NATIVE_TITLE_PREFIX = "[盐检] "
     private const val NATIVE_DESCRIPTION = "由 盐检 · SaltAudit 智能歌单自动同步"
 
@@ -159,14 +180,152 @@ object HostPlaylistBridge {
         if (!trackReady) return emptyMap()
         val repo = trackRepo ?: return emptyMap()
         val ref = targets?.observeAllTracks ?: return emptyMap()
+        val listenCounts = loadListenPlayCounts()
         return runCatching {
             firstListOf(ref, repo)
                 .filterNotNull()
-                .mapNotNull { snapshotOf(it) }
+                .mapNotNull { snapshotOf(it, listenCounts) }
                 .associateBy { it.id }
         }.onFailure {
             PluginLog.warn("读取宿主曲库失败", it)
         }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Reads real playback counts from SPW 1.19.3+'s `Listen` table via Room's unobfuscated
+     * read-only `RoomDatabase.useConnection(true)` -> `PooledConnection.usePrepared(...)` API.
+     *
+     * SPW 1.19.3 no longer increments `Track.playCount`; every completed listen is recorded as a
+     * row in `Listen(trackId, audioHash, ...)`.
+     */
+    suspend fun loadListenPlayCounts(): ListenPlayCounts {
+        val db = findHostRoomDatabase() ?: return ListenPlayCounts.EMPTY
+        return runCatching {
+            queryListenPlayCountsFromDatabase(db)
+        }.onFailure {
+            PluginLog.warn("读取 Listen 播放记录失败，将回退至 Track.playCount", it)
+        }.getOrDefault(ListenPlayCounts.EMPTY)
+    }
+
+    internal suspend fun queryListenPlayCountsFromDatabase(roomDatabase: Any): ListenPlayCounts {
+        val useConnection = findNamedMethod(roomDatabase.javaClass, "useConnection", 3)
+            ?: throw NoSuchMethodException("RoomDatabase.useConnection(boolean, Function2, Continuation)")
+        useConnection.isAccessible = true
+
+        val block: suspend (Any) -> ListenPlayCounts = { transactor ->
+            queryListenPlayCountsFromConnection(transactor)
+        }
+
+        val result = suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+            try {
+                useConnection.invoke(roomDatabase, true, block, cont)
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+        return result as? ListenPlayCounts ?: ListenPlayCounts.EMPTY
+    }
+
+    private suspend fun queryListenPlayCountsFromConnection(connection: Any): ListenPlayCounts {
+        val usePrepared = findNamedMethod(connection.javaClass, "usePrepared", 3)
+            ?: throw NoSuchMethodException("PooledConnection.usePrepared(String, Function1, Continuation)")
+        usePrepared.isAccessible = true
+
+        val reader: (Any) -> ListenPlayCounts = { stmt ->
+            readListenCountsFromStatement(stmt)
+        }
+
+        val result = suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+            try {
+                usePrepared.invoke(connection, LISTEN_COUNTS_SQL, reader, cont)
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
+            }
+        }
+        return result as? ListenPlayCounts ?: ListenPlayCounts.EMPTY
+    }
+
+    private fun readListenCountsFromStatement(stmt: Any): ListenPlayCounts {
+        val cls = stmt.javaClass
+        val stepMethod = findNamedMethod(cls, "step", 0)
+            ?: throw NoSuchMethodException("SQLiteStatement.step()")
+        val isNullMethod = findNamedMethod(cls, "isNull", 1)
+            ?: throw NoSuchMethodException("SQLiteStatement.isNull(int)")
+        val getTextMethod = findNamedMethod(cls, "getText", 1)
+            ?: throw NoSuchMethodException("SQLiteStatement.getText(int)")
+        val getLongMethod = findNamedMethod(cls, "getLong", 1)
+            ?: throw NoSuchMethodException("SQLiteStatement.getLong(int)")
+
+        stepMethod.isAccessible = true
+        isNullMethod.isAccessible = true
+        getTextMethod.isAccessible = true
+        getLongMethod.isAccessible = true
+
+        val byTrackId = HashMap<String, Int>()
+        val byAudioHash = HashMap<String, Int>()
+        while (stepMethod.invoke(stmt) == true) {
+            val trackId = if (isNullMethod.invoke(stmt, 0) == true) {
+                ""
+            } else {
+                (getTextMethod.invoke(stmt, 0) as? String).orEmpty().trim()
+            }
+            val audioHash = if (isNullMethod.invoke(stmt, 1) == true) {
+                ""
+            } else {
+                (getTextMethod.invoke(stmt, 1) as? String).orEmpty().trim()
+            }
+            val count = (getLongMethod.invoke(stmt, 2) as? Number)?.toInt() ?: 0
+            if (count > 0) {
+                if (trackId.isNotEmpty()) {
+                    byTrackId[trackId] = (byTrackId[trackId] ?: 0) + count
+                }
+                if (audioHash.isNotEmpty()) {
+                    byAudioHash[audioHash] = (byAudioHash[audioHash] ?: 0) + count
+                }
+            }
+        }
+        return ListenPlayCounts(byTrackId = byTrackId, byAudioHash = byAudioHash)
+    }
+
+    private fun findHostRoomDatabase(): Any? {
+        for (repo in listOfNotNull(trackRepo, playlistRepo)) {
+            var current: Class<*>? = repo.javaClass
+            while (current != null && current != Any::class.java) {
+                for (field in current.declaredFields) {
+                    if (Modifier.isStatic(field.modifiers)) continue
+                    val value = runCatching {
+                        field.isAccessible = true
+                        field.get(repo)
+                    }.getOrNull() ?: continue
+                    if (isRoomDatabaseInstance(value)) return value
+                }
+                current = current.superclass
+            }
+        }
+        return null
+    }
+
+    private fun isRoomDatabaseInstance(obj: Any): Boolean {
+        var current: Class<*>? = obj.javaClass
+        while (current != null) {
+            if (current.name == "androidx.room.RoomDatabase") return true
+            current = current.superclass
+        }
+        return false
+    }
+
+    private fun findNamedMethod(owner: Class<*>, name: String, paramCount: Int): Method? {
+        var current: Class<*>? = owner
+        while (current != null) {
+            current.declaredMethods.firstOrNull {
+                it.name == name && it.parameterCount == paramCount && !it.isBridge && !it.isSynthetic
+            }?.let { return it }
+            for (iface in current.interfaces) {
+                findNamedMethod(iface, name, paramCount)?.let { return it }
+            }
+            current = current.superclass
+        }
+        return null
     }
 
     suspend fun listNativePlaylists(): List<NativePlaylistInfo> {
@@ -493,11 +652,17 @@ object HostPlaylistBridge {
         }.invoke(target)
     }.getOrNull()
 
-    private fun snapshotOf(track: Any): TrackSourceSnapshot? {
+    private fun snapshotOf(
+        track: Any,
+        listenCounts: ListenPlayCounts = ListenPlayCounts.EMPTY
+    ): TrackSourceSnapshot? {
         val id = callGetter(track, "getId") as? String ?: return null
         val rawBitrate = (callGetter(track, "getBitrate") as? Number)?.toFloat() ?: 0f
         val bitrateKbps = if (rawBitrate > 20_000f) rawBitrate / 1000f else rawBitrate
         val rawPath = callGetter(track, "getPath") as? String ?: ""
+        val audioHash = callGetter(track, "getAudioHash") as? String ?: ""
+        val legacyPlayCount = (callGetter(track, "getPlayCount") as? Number)?.toInt() ?: 0
+        val effectivePlayCount = listenCounts.resolve(id, audioHash, legacyPlayCount)
         return TrackSourceSnapshot(
             id = id,
             title = callGetter(track, "getTitle") as? String ?: "",
@@ -511,14 +676,14 @@ object HostPlaylistBridge {
             isFavorite = callGetter(track, "isFavorite") as? Boolean ?: false,
             readable = callGetter(track, "getReadable") as? Boolean ?: false,
             path = AudioPathResolver.normalizePathString(rawPath),
-            playCount = (callGetter(track, "getPlayCount") as? Number)?.toInt() ?: 0,
+            playCount = effectivePlayCount,
             addedTimeMs = (callGetter(track, "getAddedTime") as? Number)?.toLong() ?: 0L,
             modifiedTimeMs = (callGetter(track, "getModifiedTime") as? Number)?.toLong() ?: 0L,
             fileSizeBytes = (callGetter(track, "getSize") as? Number)?.toLong() ?: 0L,
             hostSampleRate = (callGetter(track, "getSampleRate") as? Number)?.toInt() ?: 0,
             hostBitsPerSample = (callGetter(track, "getBitsPerSample") as? Number)?.toInt() ?: 0,
             hostBitrateKbps = bitrateKbps,
-            hostAudioHash = callGetter(track, "getAudioHash") as? String ?: ""
+            hostAudioHash = audioHash
         )
     }
 }

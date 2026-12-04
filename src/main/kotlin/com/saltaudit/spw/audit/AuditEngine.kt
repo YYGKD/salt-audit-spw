@@ -30,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,6 +88,9 @@ class AuditEngine(
     @Volatile
     private var scanJob: Job? = null
 
+    @Volatile
+    private var playCountRefreshJob: Job? = null
+
     fun start() {
         config.addListener { updated -> _settings.value = updated }
 
@@ -123,6 +127,7 @@ class AuditEngine(
             }
             _quarantineRecords.value = quarantineManager.listRecords()
             refreshDiagnosticsInternal()
+            refreshPlayCountsFromHostInternal()
         }
     }
 
@@ -339,7 +344,40 @@ class AuditEngine(
     }
 
     fun onTrackPlaybackEnded() {
-        // Lightweight hook for future play-count refresh; no heavy IO on playback thread.
+        // Debounce briefly so SPW's ListenRecorder flushes the finished listen to Room before we read it.
+        playCountRefreshJob?.cancel()
+        playCountRefreshJob = scope.launch {
+            delay(1_500L)
+            refreshPlayCountsFromHostInternal()
+        }
+    }
+
+    private suspend fun refreshPlayCountsFromHostInternal() {
+        if (!HostPlaylistBridge.isTrackRepoReady() && !HostPlaylistBridge.isNativePlaylistReady()) return
+        val counts = HostPlaylistBridge.loadListenPlayCounts()
+        if (counts.isEmpty) return
+
+        reportMutex.withLock {
+            val currentTracks = _report.value.tracks
+            if (currentTracks.isEmpty()) return@withLock
+            var changedCount = 0
+            val updatedTracks = currentTracks.map { track ->
+                val resolved = counts.resolve(track.trackId, track.audioHash, track.playCount)
+                if (resolved != track.playCount) {
+                    changedCount++
+                    track.copy(playCount = resolved)
+                } else {
+                    track
+                }
+            }
+            if (changedCount > 0) {
+                store.saveAuditCache(updatedTracks)
+                _report.value = LibraryAuditor.buildReport(updatedTracks)
+                PluginLog.info(
+                    "已从 SPW Listen 播放记录同步 $changedCount 首曲目的真实播放次数（累计有播放记录曲目：${counts.byTrackId.size} 首）"
+                )
+            }
+        }
     }
 
     private suspend fun upsertSmartPlaylistLocked(definition: SmartPlaylistDefinition) {

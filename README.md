@@ -1,6 +1,6 @@
 # 盐检 · SaltAudit — 真假无损检测与智能歌单
 
-基于 [`Moriafly/spw-workshop-api`](https://github.com/Moriafly/spw-workshop-api) (`0.1.0-dev23`) 开发的 Salt Player for Windows 曲库体检、真假无损频谱鉴伪与智能动态歌单插件（已实测适配 SPW 1.19.3）。
+基于 [`Moriafly/spw-workshop-api`](https://github.com/Moriafly/spw-workshop-api) (`0.1.0-dev23`) 开发的 Salt Player for Windows 曲库体检、真假无损频谱鉴伪与智能动态歌单插件（已实测适配 SPW 1.19.3 / 1.20.0）。
 
 ## 核心功能
 
@@ -36,7 +36,7 @@
 ```
 
 构建完成后，在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择：
-`build/libs/plugin-com.saltaudit.spw.audit-1.0.6.spmod`
+`build/libs/plugin-com.saltaudit.spw.audit-1.0.7.spmod`
 
 ## 开源协议
 

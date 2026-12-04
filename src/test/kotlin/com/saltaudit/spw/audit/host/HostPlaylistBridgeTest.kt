@@ -2,6 +2,7 @@ package com.saltaudit.spw.audit.host
 
 import com.saltaudit.spw.audit.model.AuditedTrack
 import com.saltaudit.spw.audit.model.SmartPlaylistDefinition
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -50,6 +51,80 @@ class HostPlaylistBridgeTest {
             assertTrue(Files.isRegularFile(Path.of(result.m3u8Path!!)))
         } finally {
             root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun queryListenPlayCountsReadsRoomUseConnectionAndResolvesWithoutDoubleCounting() = runBlocking {
+        val rows = listOf(
+            Triple<String?, String?, Long>("track-a", "hash-a", 3L),
+            Triple<String?, String?, Long>("track-old-a", "hash-a", 2L),
+            Triple<String?, String?, Long>("track-b", null, 4L),
+            Triple<String?, String?, Long>(null, "hash-only", 5L)
+        )
+        val fakeDb = FakeRoomDatabase(rows)
+
+        val counts = HostPlaylistBridge.queryListenPlayCountsFromDatabase(fakeDb)
+        assertTrue(fakeDb.usedReadOnly)
+        assertTrue(fakeDb.executedSql.contains("FROM Listen"))
+
+        // track-a has 3 by trackId, and 3+2=5 by hash-a -> maxOf(3, 5) = 5 (never 8!)
+        assertEquals(5, counts.resolve("track-a", "hash-a", legacyPlayCount = 0))
+        // track-b has null audioHash -> matched by trackId = 4
+        assertEquals(4, counts.resolve("track-b", "", legacyPlayCount = 0))
+        // brand new track id with matching audioHash -> matched by hash = 5
+        assertEquals(5, counts.resolve("track-migrated", "hash-only", legacyPlayCount = 0))
+        // unplayed track stays 0, or respects legacy Track.playCount if greater
+        assertEquals(0, counts.resolve("track-never", "hash-never", legacyPlayCount = 0))
+        assertEquals(2, counts.resolve("track-never", "hash-never", legacyPlayCount = 2))
+    }
+
+    private class FakeSQLiteStatement(
+        private val rows: List<Triple<String?, String?, Long>>
+    ) {
+        private var idx = -1
+
+        fun step(): Boolean {
+            idx++
+            return idx < rows.size
+        }
+
+        fun isNull(col: Int): Boolean = when (col) {
+            0 -> rows[idx].first == null
+            1 -> rows[idx].second == null
+            else -> false
+        }
+
+        fun getText(col: Int): String = when (col) {
+            0 -> rows[idx].first ?: ""
+            1 -> rows[idx].second ?: ""
+            else -> ""
+        }
+
+        fun getLong(col: Int): Long = if (col == 2) rows[idx].third else 0L
+    }
+
+    private class FakePooledConnection(
+        private val rows: List<Triple<String?, String?, Long>>,
+        private val onSql: (String) -> Unit
+    ) {
+        suspend fun <R> usePrepared(sql: String, block: (Any) -> R): R {
+            delay(1)
+            onSql(sql)
+            return block(FakeSQLiteStatement(rows))
+        }
+    }
+
+    private class FakeRoomDatabase(
+        private val rows: List<Triple<String?, String?, Long>>
+    ) {
+        var usedReadOnly: Boolean = false
+        var executedSql: String = ""
+
+        suspend fun <R> useConnection(isReadOnly: Boolean, block: suspend (Any) -> R): R {
+            delay(1)
+            usedReadOnly = isReadOnly
+            return block(FakePooledConnection(rows) { executedSql = it })
         }
     }
 

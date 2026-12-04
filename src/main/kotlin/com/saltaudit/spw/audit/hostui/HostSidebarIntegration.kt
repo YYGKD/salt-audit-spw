@@ -283,24 +283,72 @@ class HostSidebarIntegration(
                                     AuditSidebarIcon(color = iconTint)
                                 }
                             }
-                            bridge.sidebarRowMethod.invoke(
-                                null,
-                                label,
-                                isSelected,
-                                null,
-                                false,
-                                modifier,
-                                null,
-                                null,
-                                icon,
-                                currentComposer,
-                                0,
-                                108
+                            invokeSidebarRowDirect(
+                                bridge = bridge,
+                                label = label,
+                                isSelected = isSelected,
+                                arg2 = null,
+                                arg3 = false,
+                                arg4 = modifier,
+                                arg5 = null,
+                                arg6 = null,
+                                icon = icon,
+                                composer = currentComposer,
+                                defaultMask = 108
                             )
                         }
                     }
                 }
             )
+
+            // 1b. Suppress host sidebar active highlight while SaltAudit is open using a Compose hook
+            // (SPW 1.20.0+ enforces replaceComposable instead of hookMethod on @Composable targets).
+            // Scoped strictly to SPW's own sidebar class and isolated so it can never block main hooks.
+            runCatching {
+                val controlTarget = bridge.targets.sidebar.control
+                installed += registrar.replaceComposable(
+                    className = controlTarget.className,
+                    methodName = controlTarget.name,
+                    inClass = entrySite.target.className,
+                    parameterTypes = controlTarget.beforeComposerParameters,
+                    priority = 60,
+                    content = object : ComposableHook() {
+                        @Composable
+                        override fun Content(call: UiHookCall) {
+                            val args = call.arguments
+                            val label = args.getOrNull(0) as? String ?: ""
+                            val origSelected = args.getOrNull(1) as? Boolean ?: false
+                            val effectiveSelected = if (embeddedActive.value) false else origSelected
+                            val arg2 = args.getOrNull(2)
+                            val arg3 = args.getOrNull(3) as? Boolean ?: false
+                            val arg4 = args.getOrNull(4)
+                            val arg5 = args.getOrNull(5)
+                            val arg6 = args.getOrNull(6)
+                            val icon = args.getOrNull(7)
+                            var defaultMask = 0
+                            if (arg2 == null) defaultMask = defaultMask or 4
+                            if (arg4 == null) defaultMask = defaultMask or 16
+                            if (arg5 == null) defaultMask = defaultMask or 32
+                            if (arg6 == null) defaultMask = defaultMask or 64
+                            invokeSidebarRowDirect(
+                                bridge = bridge,
+                                label = label,
+                                isSelected = effectiveSelected,
+                                arg2 = arg2,
+                                arg3 = arg3,
+                                arg4 = arg4,
+                                arg5 = arg5,
+                                arg6 = arg6,
+                                icon = icon,
+                                composer = currentComposer,
+                                defaultMask = defaultMask
+                            )
+                        }
+                    }
+                )
+            }.onFailure { err ->
+                PluginLog.warn("Optional host sidebar highlight suppression hook skipped", err)
+            }
 
             // 2. Append SaltAudit overlay inside the outer BoxScope right after AppNavigation.
             // Never replaces AppNavigation or touches AppNavigationKt.Content, keeping SaveableStateHolder 100% intact.
@@ -367,6 +415,35 @@ class HostSidebarIntegration(
             navigationReady = false
             throw t
         }
+    }
+
+    private fun invokeSidebarRowDirect(
+        bridge: PreparedBridge,
+        label: String,
+        isSelected: Boolean,
+        arg2: Any?,
+        arg3: Boolean,
+        arg4: Any?,
+        arg5: Any?,
+        arg6: Any?,
+        icon: Any?,
+        composer: androidx.compose.runtime.Composer,
+        defaultMask: Int
+    ) {
+        bridge.sidebarRowMethod.invoke(
+            null,
+            label,
+            isSelected,
+            arg2,
+            arg3,
+            arg4,
+            arg5,
+            arg6,
+            icon,
+            composer,
+            0,
+            defaultMask
+        )
     }
 
     private fun runOnEdt(block: () -> Unit) {
