@@ -36,7 +36,7 @@
 ```
 
 构建完成后，在 SPW 中打开 **创意工坊 → 模组管理 → 导入模组**，选择：
-`build/libs/plugin-com.saltaudit.spw.audit-1.0.5.spmod`
+`build/libs/plugin-com.saltaudit.spw.audit-1.0.6.spmod`
 
 ## 开源协议
 

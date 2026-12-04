@@ -9,6 +9,7 @@ import com.saltaudit.spw.audit.audit.QuarantineManager
 import com.saltaudit.spw.audit.audit.TrackAuditScanner
 import com.saltaudit.spw.audit.data.AuditStore
 import com.saltaudit.spw.audit.host.HostPlaylistBridge
+import com.saltaudit.spw.audit.host.WindowsExplorerOpener
 import com.saltaudit.spw.audit.model.AuditReport
 import com.saltaudit.spw.audit.model.AuditedTrack
 import com.saltaudit.spw.audit.model.HostBridgeDiagnostics
@@ -38,9 +39,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.awt.Desktop
-import java.nio.file.Files
-import java.nio.file.Path
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
@@ -252,19 +250,7 @@ class AuditEngine(
         scope.launch {
             runCatching {
                 val target = AudioPathResolver.toLocalPath(path) ?: return@runCatching
-                val os = System.getProperty("os.name").lowercase()
-                if (os.contains("win")) {
-                    if (Files.exists(target)) {
-                        ProcessBuilder("explorer.exe", "/select,${target.toAbsolutePath()}").start()
-                    } else if (target.parent != null && Files.exists(target.parent)) {
-                        ProcessBuilder("explorer.exe", target.parent.toAbsolutePath().toString()).start()
-                    }
-                } else if (Desktop.isDesktopSupported()) {
-                    val dir = if (Files.isDirectory(target)) target else target.parent
-                    if (dir != null && Files.exists(dir)) {
-                        Desktop.getDesktop().open(dir.toFile())
-                    }
-                }
+                WindowsExplorerOpener.revealPath(target)
             }.onFailure {
                 PluginLog.warn("Failed to open path in explorer: $path", it)
             }
