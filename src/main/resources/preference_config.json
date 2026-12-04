@@ -1,0 +1,89 @@
+{
+  "configs": [
+    {
+      "title": "盐检 · 曲库实验室",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开盐检工作台",
+          "summary": "在左侧栏未嵌入或权限受限时，可通过独立窗口打开盐检",
+          "arrow_type": "none",
+          "on_click": "com.saltaudit.spw.audit.MainPlugin.onOpenWorkbenchClick"
+        },
+        {
+          "key": "sidebar.enabled",
+          "type": "switch",
+          "title": "左侧栏原生嵌入",
+          "summary": "在 SPW 左侧导航栏显示「盐检」入口（需授权类变换权限）",
+          "default_value": true
+        },
+        {
+          "key": "sidebar.label",
+          "type": "edittext",
+          "title": "左侧栏显示名称",
+          "summary": "建议 2~4 个字，如「盐检」或「曲库体检」",
+          "default_value": "盐检"
+        }
+      ]
+    },
+    {
+      "title": "扫描与真假无损鉴伪",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "scan.sample_points",
+          "type": "list",
+          "title": "频谱抽样精度",
+          "summary": "抽样点数越多越准确，3 点模式兼顾速度与精度",
+          "entries": ["快速（2点抽样）", "均衡（3点抽样，推荐）", "深度（5点抽样）"],
+          "entry_values": ["2", "3", "5"],
+          "default_value": "3"
+        },
+        {
+          "key": "scan.concurrency",
+          "type": "list",
+          "title": "后台扫描并发数",
+          "summary": "为适配 SPW 512MB 内存上限，建议 1~2 线程",
+          "entries": ["单线程（最省内存）", "双线程（推荐）"],
+          "entry_values": ["1", "2"],
+          "default_value": "2"
+        },
+        {
+          "key": "scan.check_cover_size",
+          "type": "switch",
+          "title": "检查内嵌封面尺寸异常",
+          "summary": "标出无封面、分辨率过低 (<300px) 或体积过大 (>2MB) 的歌曲",
+          "default_value": true
+        },
+        {
+          "key": "quarantine.dir",
+          "type": "edittext",
+          "title": "安全隔离区目录",
+          "summary": "留空则使用插件数据目录下的 quarantine 文件夹，清理时只移动不硬删",
+          "default_value": ""
+        }
+      ]
+    },
+    {
+      "title": "智能动态歌单",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "playlist.auto_sync_after_scan",
+          "type": "switch",
+          "title": "扫描完成后自动同步已启用的动态歌单",
+          "summary": "将标记为「自动同步」的智能歌单刷新到 SPW 原生歌单与 M3U8",
+          "default_value": false
+        },
+        {
+          "key": "playlist.m3u8_dir",
+          "type": "edittext",
+          "title": "M3U8 歌单导出目录",
+          "summary": "留空则导出至插件数据目录下的 playlists 文件夹",
+          "default_value": ""
+        }
+      ]
+    }
+  ]
+}
